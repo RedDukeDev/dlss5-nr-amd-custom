@@ -104,8 +104,8 @@ What was measured on an RX 7900 XT, 960x540 to 1920x1080:
 
 | network | time per frame | note |
 |---|---|---|
-| super resolution, preset M (the default) | 5.7 ms | its heavy layers native; translated they take 20 to 30 ms |
-| super resolution, preset K and J | 4 ms | its heavy layers native, the rest translated |
+| super resolution, preset M | 5.7 ms | its heavy layers native; translated they take 20 to 30 ms |
+| super resolution, preset K (the default) and J | 4 ms | its heavy layers native, the rest translated |
 | ray reconstruction | 72 ms | translated, no native kernels yet |
 
 Ray reconstruction in a game: the game offers it when OptiScaler reports `SuperSamplingDenoising.Available`
