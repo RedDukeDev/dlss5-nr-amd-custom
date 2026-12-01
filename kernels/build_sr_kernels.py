@@ -162,7 +162,7 @@ def bundle(bundler, parts, scratch, output):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--d4r", help="a d4r checkout (the windows branch)")
+    ap.add_argument("--d4r", help="a d4r checkout (the main branch)")
     ap.add_argument("--out", default=os.path.join(HERE, "sr"), help="where the code objects and the manifest go")
     ap.add_argument("--arch", action="append", help="build for this target only (repeatable)")
     ap.add_argument("--wide-groups", type=int, default=4, help="NG of enc4 and dec4 (default 4)")

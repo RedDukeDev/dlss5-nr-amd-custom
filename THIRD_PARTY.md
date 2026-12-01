@@ -20,7 +20,7 @@ upscale, and its hand-written kernels are what the native super resolution layer
 
 - **Super resolution kernels:** the eleven `dltss_pwin_*_layer` kernels (preset K) and the five Swin blocks
   (presets L and M) are d4r's WMMA code. `kernels/build_sr_kernels.py` builds them from the `third_party/d4r` submodule
-  (the `windows` branch); the compiled kernels in the release package are built from
+  (the `main` branch); the compiled kernels in the release package are built from
   GPL-3 code and stay under that licence.
 - **Command-list module:** `zluda/d4r_commands` in the OptiScaler fork (the split of the game's command list
   at a boundary, `record_boundary`, resource states, retirement) is d4r's, used by the DLSS upscaler feature
