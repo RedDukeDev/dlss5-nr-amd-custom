@@ -228,6 +228,7 @@ int main(int argc, char **argv) {
     bool reset_every = false;   // every frame is a first one (the history is not used)
     int reset_at = -1;          // and the frame that is one besides the first
     int reset_parity = -1;      // and every frame of this parity (0 even, 1 odd)
+    int switch_preset = -1;     // half way through, the upscaler is made again with this preset, as a player changing it does
     bool means = false;   // print the output mean colour after every frame
     std::string scene = "gradient";   // gradient | const | corner | topleft: what the colour holds (for probing)
     uint32_t dynamic_w = 0, dynamic_h = 0;
@@ -277,6 +278,7 @@ int main(int argc, char **argv) {
         else if (key == "--reset-at") reset_at = atoi(value.c_str());
         else if (key == "--reset-parity") reset_parity = atoi(value.c_str());
         else if (key == "--quality") quality = atoi(value.c_str());
+        else if (key == "--switch-preset") switch_preset = atoi(value.c_str());
         else if (key == "--preset") preset = atoi(value.c_str());   // 1 A .. 11 K, 12 L, 13 M; 0 the library's own
         else if (key == "--exposure-value") exposure_value = (float)atof(value.c_str());
         else if (key == "--mask-value") mask_value = (float)atof(value.c_str());
@@ -438,7 +440,19 @@ int main(int argc, char **argv) {
             f.reactive_mask = {reactive, D3D12_RESOURCE_STATE_COMMON};
             f.transparency_mask = {transparency, D3D12_RESOURCE_STATE_COMMON};
         }
-        f.reset = frame == 0 || reset_every || (reset_at >= 0 && frame == reset_at) || (reset_parity >= 0 && frame % 2 == reset_parity);
+        const bool switched = switch_preset >= 0 && frame == frames / 2;
+        if (switched) {
+            wait_idle(gpu);
+            dlss5nr_upscaler_destroy(upscaler);
+            upscaler = nullptr;
+            info.preset = switch_preset;
+            if (dlss5nr_upscaler_create(&info, &upscaler) != 0) {
+                printf("[FAIL] create again: %s\n", dlss5nr_upscaler_last_error());
+                return 1;
+            }
+            printf("[ OK ] made again with preset %d\n", switch_preset);
+        }
+        f.reset = switched || frame == 0 || reset_every || (reset_at >= 0 && frame == reset_at) || (reset_parity >= 0 && frame % 2 == reset_parity);
         const auto start = std::chrono::steady_clock::now();
         if (dlss5nr_upscaler_evaluate(upscaler, gpu.queue, &f) != 0) {
             printf("[FAIL] evaluate (frame %d): %s\n", frame, dlss5nr_upscaler_last_error());

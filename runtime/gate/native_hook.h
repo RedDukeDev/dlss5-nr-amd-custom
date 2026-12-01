@@ -23,6 +23,8 @@
 #include <string.h>
 #include <windows.h>
 
+#include <mutex>
+
 // Include this AFTER the proxy's logf() is defined. It is a member of an
 // anonymous namespace there, so declaring it here would not resolve the calls
 // below -- it would make every call in the proxy ambiguous instead. Ordinary
@@ -45,6 +47,8 @@ struct Runtime {
     // Optional: read a u32 global out of a code object (see Entry::prep).
     hipError_t (*module_get_global)(void **, size_t *, hipModule_t, const char *) = nullptr;
     hipError_t (*memcpy_dtoh)(void *, void *, size_t) = nullptr;
+    // Optional: clear a code object's table of prepared weights (see Entry::forget).
+    hipError_t (*memset_async)(void *, int, size_t, hipStream_t) = nullptr;
     bool tried = false;
     bool ready = false;
 };
@@ -67,6 +71,7 @@ inline Runtime &runtime() {
     r.module_launch = (decltype(r.module_launch))GetProcAddress(hip, "hipModuleLaunchKernel");
     r.module_get_global = (decltype(r.module_get_global))GetProcAddress(hip, "hipModuleGetGlobal");
     r.memcpy_dtoh = (decltype(r.memcpy_dtoh))GetProcAddress(hip, "hipMemcpyDtoH");
+    r.memset_async = (decltype(r.memset_async))GetProcAddress(hip, "hipMemsetAsync");
     r.ready = r.module_load_data && r.module_get_function && r.module_launch;
     if (!r.ready) logf("[native] amdhip64_7.dll does not export the three expected functions\n");
     return r;
@@ -81,6 +86,7 @@ struct Entry {
     unsigned waves = 0;     // waves per block to launch with, when not the PTX's (the grid is the same)
     hipFunction_t fn = nullptr;
     bool dead = false;      // tried and failed: never again this run
+    bool told = false;      // a launch that was not the one it was written for has been reported
     unsigned launches = 0;
 
     // Kernels that carry their own weight preparation (the super resolution layers) say so through
@@ -110,6 +116,12 @@ struct Entry {
     unsigned long long prep_last = 0;
     unsigned long long prep_seen[16] = {};
     unsigned prep_seen_count = 0;
+    // A network that holds this kernel has been loaded (again): its weights may be where an earlier one's were, so
+    // nothing prepared before counts. Done at the next launch, in order on its stream: the host's record, and the
+    // code object's own table of the weights it has prepared (g_prep_keys).
+    volatile bool forget = false;
+    void *prep_keys = nullptr;
+    size_t prep_keys_bytes = 0;
 };
 
 // Raised from 32 when the manifest outgrew it: lines past the limit used to be
@@ -142,10 +154,6 @@ inline void load_one_manifest(const char *path) {
 
     char line[512];
     while (fgets(line, sizeof line, file)) {
-        if (g_entry_count == kMaxEntries) {
-            logf("[native] manifest has more than %u kernels: the rest stay translated\n", kMaxEntries);
-            break;
-        }
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
         Entry e;
@@ -180,6 +188,21 @@ inline void load_one_manifest(const char *path) {
         else
             snprintf(e.object, sizeof e.object, "%s%s", base, object);
         if (!e.entry[0]) strncpy(e.entry, e.kernel, sizeof e.entry - 1);
+        // Every network loaded hands its manifest over again: a line already there is not added twice (the table
+        // is of a fixed size), but what its kernel had prepared is forgotten.
+        bool known = false;
+        for (unsigned i = 0; i < g_entry_count && !known; ++i) {
+            Entry &old = g_entries[i];
+            known = strcmp(old.kernel, e.kernel) == 0 && strcmp(old.object, e.object) == 0 &&
+                    strcmp(old.entry, e.entry) == 0 && old.bx == e.bx && old.by == e.by && old.bz == e.bz &&
+                    old.args == e.args && old.waves == e.waves;
+            if (known) old.forget = true;
+        }
+        if (known) continue;
+        if (g_entry_count == kMaxEntries) {
+            logf("[native] manifest has more than %u kernels: the rest stay translated\n", kMaxEntries);
+            break;
+        }
         // Written whole before it is counted: a launch on another thread reads the count and then the
         // entries, while a later network's manifest may still be coming in.
         g_entries[g_entry_count] = e;
@@ -193,11 +216,10 @@ inline void load_one_manifest(const char *path) {
 
 // NVCUDA_PROXY_NATIVE names one manifest, or several joined by ';' (the neural rendering kernels
 // and the super resolution ones live in separate files).
-inline void load_manifest() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+inline std::mutex g_manifest_lock;   // one manifest is read at a time
 
+inline void load_environment_manifests() {
+    std::lock_guard<std::mutex> guard(g_manifest_lock);
     char paths[4 * MAX_PATH] = {};
     if (!GetEnvironmentVariableA("NVCUDA_PROXY_NATIVE", paths, sizeof paths)) return;
     // Split by hand: load_one_manifest uses strtok itself, which keeps one global position.
@@ -207,6 +229,20 @@ inline void load_manifest() {
         if (*start) load_one_manifest(start);
         start = end ? end + 1 : nullptr;
     }
+}
+
+// What the environment names, once.
+inline void load_manifest() {
+    static std::once_flag once;
+    std::call_once(once, load_environment_manifests);
+}
+
+// A network's manifest, as it loads. Returns how many kernels there are now.
+inline int add_manifest(const char *path) {
+    load_manifest();
+    std::lock_guard<std::mutex> guard(g_manifest_lock);
+    if (path && *path) load_one_manifest(path);
+    return (int)g_entry_count;
 }
 
 
@@ -241,6 +277,8 @@ inline void read_prep_description(Entry &e, hipModule_t module) {
         e.prep_key_offset = (long)at;   // the older form: 0 means "no key"
     }
     read_u32_global(module, "d4r_prep_key_slots", e.prep_slots);
+    if (!r.module_get_global || r.module_get_global(&e.prep_keys, &e.prep_keys_bytes, module, "g_prep_keys") != 0)
+        e.prep_keys = nullptr;
     read_u32_global(module, "d4r_block_z", e.block_z);
     read_u32_global(module, "d4r_grid_x", e.grid_x);
     if (e.prep_slots > 16) e.prep_slots = 16;
@@ -401,19 +439,36 @@ inline bool try_launch(const char *name, unsigned gx, unsigned gy, unsigned gz, 
             if ((size_t)extra[k] == 1) buffer = extra[k + 1];
             if ((size_t)extra[k] == 2) size = *(const size_t *)extra[k + 1];
         }
+        // Not the launch this line is for: another line may be (another version of the network, with another size
+        // of arguments, which may well be loaded after this one has run), so the line stays as it is.
         if (!buffer || size != e.args) {
-            logf("[native] %s: %zu bytes of arguments, the kernel wants %u -> translation\n", name,
-                 size, e.args);
-            e.dead = true;
-            continue;   // another line of the manifest may be for this version's size
+            if (!e.told)
+                logf("[native] %s: %zu bytes of arguments, the kernel wants %u -> not this one\n", name, size, e.args);
+            e.told = true;
+            continue;
         }
         if (bx != e.bx || by != e.by || bz != e.bz) {
-            logf("[native] %s: block %ux%ux%u against %ux%ux%u expected -> translation\n", name, bx,
-                 by, bz, e.bx, e.by, e.bz);
-            e.dead = true;
+            if (!e.told)
+                logf("[native] %s: block %ux%ux%u against %ux%ux%u expected -> not this one\n", name, bx, by, bz, e.bx,
+                     e.by, e.bz);
+            e.told = true;
             continue;
         }
         if (!bind(e)) return false;
+        if (e.forget) {
+            e.forget = false;
+            e.prep_last = 0;
+            e.prep_seen_count = 0;
+            if (e.prep_keys && runtime().memset_async) {
+                const hipError_t cleared = runtime().memset_async(e.prep_keys, 0, e.prep_keys_bytes,
+                                                                  effective_stream((hipStream_t)stream));
+                if (cleared != 0) {
+                    logf("[native] %s: clearing the prepared weights -> %d, translation from here on\n", name, cleared);
+                    e.dead = true;
+                    return false;
+                }
+            }
+        }
 
         // CUDA and HIP agree that marker 1 is the buffer and 2 its size, but
         // not on how the list ends: CUDA uses a null pointer, HIP the value 3.

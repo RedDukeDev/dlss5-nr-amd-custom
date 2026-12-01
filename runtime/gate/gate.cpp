@@ -30,6 +30,11 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "gate_forwards.h"
 
@@ -87,20 +92,22 @@ void *real(const char *name) { return zluda() ? (void *)GetProcAddress(zluda(), 
 void *g_get_function = nullptr;
 void *g_launch = nullptr;
 
-// Function handle -> kernel name. Grows with the modules the network loads,
-// a few hundred entries; read on every launch, so a flat array under a lock
-// is plenty.
-struct Named {
-    CUfunction handle;
-    char name[112];
-};
-Named g_names[1024];
-unsigned g_name_count = 0;
+// Function handle -> kernel name, read on every launch. A network that is released unloads its modules, and the
+// handles of the ones loaded next may be the same addresses again: what was asked for last is what a handle is.
+// The names are kept for good, so what name_of returns stays valid whatever is registered meanwhile.
+std::shared_mutex g_names_lock;
+std::unordered_set<std::string> g_name_pool;
+std::unordered_map<CUfunction, const char *> g_names;
 
 const char *name_of(CUfunction f) {
-    for (unsigned i = 0; i < g_name_count; ++i)
-        if (g_names[i].handle == f) return g_names[i].name;
-    return "";
+    std::shared_lock<std::shared_mutex> guard(g_names_lock);
+    const auto found = g_names.find(f);
+    return found != g_names.end() ? found->second : "";
+}
+
+void remember_name(CUfunction f, const char *name) {
+    std::unique_lock<std::shared_mutex> guard(g_names_lock);
+    g_names[f] = g_name_pool.insert(name).first->c_str();
 }
 
 } // namespace
@@ -245,20 +252,7 @@ extern "C" {
 // The runtime hands the gate the native kernels of each network as that network loads, after the first
 // launch may have happened: the manifests of the networks loaded together are all the gate knows.
 // Returns how many kernels it now has.
-__declspec(dllexport) int dlss5nr_gate_add_manifest(const char *path) {
-    static CRITICAL_SECTION lock;
-    static bool made = false;
-    if (!made) {
-        InitializeCriticalSection(&lock);
-        made = true;
-    }
-    EnterCriticalSection(&lock);
-    native::load_manifest();   // the one the environment names, once
-    if (path && *path) native::load_one_manifest(path);
-    const int count = (int)native::g_entry_count;
-    LeaveCriticalSection(&lock);
-    return count;
-}
+__declspec(dllexport) int dlss5nr_gate_add_manifest(const char *path) { return native::add_manifest(path); }
 
 __declspec(dllexport) CUresult cuModuleGetFunction(CUfunction *out, CUmodule module, const char *name) {
     if (!g_get_function) g_get_function = real("cuModuleGetFunction");
@@ -292,16 +286,7 @@ __declspec(dllexport) CUresult cuModuleGetFunction(CUfunction *out, CUmodule mod
             logf("[swap] cannot read %s\n", sw.ptx);
         }
     }
-    if (r == 0 && out && name) {
-        EnterCriticalSection(&g_lock);
-        if (g_name_count < sizeof g_names / sizeof g_names[0]) {
-            Named &n = g_names[g_name_count++];
-            n.handle = *out;
-            strncpy(n.name, name, sizeof n.name - 1);
-            n.name[sizeof n.name - 1] = 0;
-        }
-        LeaveCriticalSection(&g_lock);
-    }
+    if (r == 0 && out && name) remember_name(*out, name);
     return r;
 }
 
